@@ -3,6 +3,10 @@
 *.avi
 *.png
 *.jpg
+!perception/tasks/slalom/tests/test_outputs/
+!perception/tasks/slalom/tests/test_outputs/*.png
+!perception/tasks/slalom/tests/test_outputs/**/
+!perception/tasks/slalom/tests/test_outputs/**/*.png
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

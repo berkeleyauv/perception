@@ -8,3 +8,4 @@ __pycache__/
 *.egg-info/
 test_images
 .pytest_cache
+test_outputs/

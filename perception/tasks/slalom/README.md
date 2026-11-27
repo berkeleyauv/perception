@@ -53,6 +53,26 @@ Use `detector.detect_white_pole_target(...)` / `detector.annotate_white_pole(...
 pytest perception/tasks/slalom/tests
 ```
 
+## Augment Images for Detector Tuning
+
+`augment_data.py` writes separate Gaussian-blurred and color-cast copies of an
+image or dataset. It does not modify the source. If the input follows a YOLO
+`images/` + `labels/` layout, it copies each matching label for every generated
+image because these augmentations do not change geometry.
+
+From the repository's `perception/` directory, run:
+
+```bash
+python -m perception.tasks.slalom.augment_data \
+  --input "Slalom Task" \
+  --output "Slalom Task Augmented"
+```
+
+The output includes the original image plus light/strong blur, blue cast, red
+attenuation, warm cast, and low-contrast variants. Use `--no-originals` to
+write only augmented variants. For one image, set `--input` to its path; for
+example, `course_footage/channel5.png`.
+
 ## Algorithm
 
 1. Convert the frame to HSV.

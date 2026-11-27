@@ -162,10 +162,41 @@ class SlalomDetector:
             white_mask, "white", width, height, contrast_frame=frame_bgr
         )
 
-        red_pipe = self._choose_red_pipe(red_pipes, width)
-        left_white_pipe, right_white_pipe = self._choose_adjacent_whites(
-            red_pipe, white_pipes
+        # In blue underwater footage, a white PVC pole may still look highly
+        # saturated and blend into the local brightness background. If color
+        # segmentation finds no white candidate, look for long, bright,
+        # near-vertical edge pairs as a fallback.
+        if not white_pipes:
+            white_candidates = self._find_bright_vertical_line_candidates(frame_bgr)
+            white_pipe = self._choose_white_proxy_pipe(white_candidates, width)
+            white_pipes = [white_pipe] if white_pipe is not None else []
+
+        if not red_pipes and white_pipes:
+            # Search near an observed white pole for its dark/red partner.
+            # This avoids promoting unrelated lane lines or shadows elsewhere
+            # in the frame to red-pole detections.
+            anchored_red = [
+                candidate
+                for white_pipe in white_pipes
+                for candidate in self._find_dark_pipe_near_white(
+                    frame_bgr, white_pipe
+                )
+            ]
+            if anchored_red:
+                red_pipes = anchored_red
+
+        red_pipe, left_white_pipe, right_white_pipe = self._choose_nearest_gate(
+            red_pipes, white_pipes, width, height
         )
+        if red_pipe is None and white_pipes:
+            # Keep a standalone white-pole detection visible in the annotation
+            # even when the red pole needed for a complete slalom estimate is
+            # absent.
+            white_pipe = self._choose_white_proxy_pipe(white_pipes, width)
+            if white_pipe.center_x < width / 2:
+                left_white_pipe = white_pipe
+            else:
+                right_white_pipe = white_pipe
 
         return self._estimate_target(
             image_width=width,
@@ -175,6 +206,189 @@ class SlalomDetector:
             left_white_pipe=left_white_pipe,
             right_white_pipe=right_white_pipe,
         )
+
+    def _find_bright_vertical_line_candidates(
+        self, frame_bgr: np.ndarray
+    ) -> list[PipeDetection]:
+        """Find bright, upright pole edges when color masks miss them."""
+        image_height, image_width = frame_bgr.shape[:2]
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (3, 3), 0)
+        edges = cv2.Canny(gray, 20, 40)
+        lines = cv2.HoughLinesP(
+            edges,
+            rho=1,
+            theta=np.pi / 180,
+            threshold=12,
+            minLineLength=max(18, int(0.12 * image_height)),
+            maxLineGap=max(6, int(0.025 * image_height)),
+        )
+        if lines is None:
+            return []
+
+        candidates: list[PipeDetection] = []
+        for line in lines[:, 0, :]:
+            x1, y1, x2, y2 = map(int, line)
+            dx, dy = x2 - x1, y2 - y1
+            length = float(np.hypot(dx, dy))
+            if length < 0.12 * image_height or abs(dy) < 2 * abs(dx):
+                continue
+
+            x, y = min(x1, x2), min(y1, y2)
+            bottom = max(y1, y2)
+            # Reject pool-edge structures and low foreground clutter; the
+            # course poles in this camera view occupy the middle of the frame.
+            if y < 0.30 * image_height or bottom > 0.82 * image_height:
+                continue
+
+            line_mask = np.zeros((image_height, image_width), dtype=np.uint8)
+            cv2.line(line_mask, (x1, y1), (x2, y2), 255, 3)
+            neighborhood = cv2.dilate(
+                line_mask, np.ones((9, 9), dtype=np.uint8)
+            ) > 0
+            line_pixels = line_mask > 0
+            side_pixels = neighborhood & ~line_pixels
+            if not np.any(side_pixels):
+                continue
+            brightness_contrast = float(
+                gray[line_pixels].mean() - gray[side_pixels].mean()
+            )
+            if brightness_contrast < 1.5:
+                continue
+
+            box_width = max(7, abs(dx) + 6)
+            box_height = abs(dy)
+            aspect_ratio = box_height / box_width
+            if aspect_ratio < 2.4:
+                continue
+
+            alignment = abs(dy) / max(length, 1.0)
+            contrast_score = float(np.clip(brightness_contrast / 30.0, 0, 1))
+            size_score = min(box_height / (0.5 * image_height), 1.0)
+            score = float(
+                np.clip(
+                    0.30 * min(aspect_ratio / 8.0, 1.0)
+                    + 0.25 * alignment
+                    + 0.25 * contrast_score
+                    + 0.20 * size_score,
+                    0.0,
+                    1.0,
+                )
+            )
+            candidates.append(
+                PipeDetection(
+                    label="white",
+                    x=max(0, x - 3),
+                    y=y,
+                    width=min(box_width, image_width - max(0, x - 3)),
+                    height=box_height,
+                    area=float(box_width * box_height),
+                    score=score,
+                    aspect_ratio=aspect_ratio,
+                    width_stability=1.0,
+                    vertical_alignment=alignment,
+                    contrast_strength=brightness_contrast,
+                )
+            )
+
+        # Hough often returns both edges of one pole. Collapse near-duplicate
+        # boxes while retaining the stronger line as the representative.
+        unique: list[PipeDetection] = []
+        for candidate in sorted(candidates, key=lambda pipe: pipe.score, reverse=True):
+            if any(
+                abs(candidate.center_x - existing.center_x) < 10
+                and abs(candidate.center_y - existing.center_y) < 24
+                for existing in unique
+            ):
+                continue
+            unique.append(candidate)
+        return unique
+
+    def _find_dark_pipe_near_white(
+        self, frame_bgr: np.ndarray, white_pipe: PipeDetection
+    ) -> list[PipeDetection]:
+        """Find a dark, upright pole in a bounded neighborhood of a white one."""
+        image_height, image_width = frame_bgr.shape[:2]
+        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        value = hsv[:, :, 2]
+        background = cv2.medianBlur(value, self.config.contrast_bg_kernel | 1)
+        difference = value.astype(np.int16) - background.astype(np.int16)
+        dark_mask = (difference < -self.config.dark_diff_thresh).astype(np.uint8) * 255
+
+        red_hue = cv2.bitwise_or(
+            cv2.inRange(
+                hsv,
+                np.array(self.config.red_low_1),
+                np.array(self.config.red_high_1),
+            ),
+            cv2.inRange(
+                hsv,
+                np.array(self.config.red_low_2),
+                np.array(self.config.red_high_2),
+            ),
+        )
+        dark_mask = cv2.bitwise_or(dark_mask, red_hue)
+
+        search_region = self._pair_search_region(frame_bgr.shape, white_pipe)
+        dark_mask = cv2.bitwise_and(dark_mask, search_region)
+
+        vertical_height = max(9, int(round(0.06 * image_height)) | 1)
+        vertical_kernel = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (3, vertical_height)
+        )
+        dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, vertical_kernel)
+        dark_mask = cv2.morphologyEx(
+            dark_mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, max(5, vertical_height // 2))),
+        )
+
+        candidates = self._find_pipe_candidates(
+            dark_mask,
+            "red",
+            image_width,
+            image_height,
+            min_aspect_ratio=2.0,
+            min_width_stability=0.05,
+            min_vertical_alignment=0.45,
+            contrast_frame=frame_bgr,
+        )
+        min_separation = 0.08 * image_width
+        max_separation = 0.20 * image_width
+        candidates = [
+            pipe
+            for pipe in candidates
+            if min_separation
+            <= abs(pipe.center_x - white_pipe.center_x)
+            <= max_separation
+        ]
+        return sorted(
+            candidates,
+            key=lambda pipe: (
+                pipe.score - 0.35 * abs(pipe.center_x - white_pipe.center_x) / image_width
+            ),
+            reverse=True,
+        )[:2]
+
+    @staticmethod
+    def _pair_search_region(
+        image_shape: tuple[int, ...], white_pipe: PipeDetection
+    ) -> np.ndarray:
+        """Mask the band beside a white pole where its dark partner may lie."""
+        image_height, image_width = image_shape[:2]
+        center_x = int(white_pipe.center_x)
+        inner_radius = max(8, int(0.08 * image_width))
+        outer_radius = max(inner_radius + 1, int(0.20 * image_width))
+        top = max(0, white_pipe.y - int(0.05 * image_height))
+        bottom = min(image_height, white_pipe.bottom_y + int(0.20 * image_height))
+        region = np.zeros((image_height, image_width), dtype=np.uint8)
+        left_start = max(0, center_x - outer_radius)
+        left_end = max(0, center_x - inner_radius)
+        right_start = min(image_width, center_x + inner_radius)
+        right_end = min(image_width, center_x + outer_radius)
+        region[top:bottom, left_start:left_end] = 255
+        region[top:bottom, right_start:right_end] = 255
+        return region
 
     def detect_white_pole_target(
         self,
@@ -602,6 +816,87 @@ class SlalomDetector:
             key=lambda pipe: pipe.score
             - 0.25 * abs(pipe.center_x - image_center) / image_width,
         )
+
+    def _choose_nearest_gate(
+        self,
+        red_pipes: list[PipeDetection],
+        white_pipes: list[PipeDetection],
+        image_width: int,
+        image_height: int,
+    ) -> tuple[
+        PipeDetection | None,
+        PipeDetection | None,
+        PipeDetection | None,
+    ]:
+        """Group color/shape candidates and prefer the nearest plausible set.
+
+        Apparent pole height and how low the poles extend in the image are the
+        main range cues. Shape score and a complete white/red/white grouping
+        help break ties; pixel brightness alone does not determine the winner.
+        """
+        best_gate: tuple[
+            float,
+            PipeDetection,
+            PipeDetection | None,
+            PipeDetection | None,
+        ] | None = None
+
+        for red_pipe in red_pipes:
+            side_candidates: list[list[PipeDetection]] = [[], []]
+            for white_pipe in white_pipes:
+                separation = abs(white_pipe.center_x - red_pipe.center_x)
+                if not 0.04 * image_width <= separation <= 0.38 * image_width:
+                    continue
+                vertical_delta = abs(white_pipe.center_y - red_pipe.center_y)
+                if vertical_delta > 0.38 * image_height:
+                    continue
+                side = 0 if white_pipe.center_x < red_pipe.center_x else 1
+                side_candidates[side].append(white_pipe)
+
+            def best_side(candidates: list[PipeDetection]) -> PipeDetection | None:
+                if not candidates:
+                    return None
+                return max(
+                    candidates,
+                    key=lambda pipe: (
+                        0.50 * pipe.score
+                        + 0.25 * min(pipe.height / max(red_pipe.height, 1), 1.0)
+                        + 0.25
+                        * (1.0 - abs(pipe.center_y - red_pipe.center_y) / image_height)
+                    ),
+                )
+
+            left = best_side(side_candidates[0])
+            right = best_side(side_candidates[1])
+            poles = [pipe for pipe in (left, red_pipe, right) if pipe is not None]
+            apparent_size = float(np.mean([pipe.height for pipe in poles])) / image_height
+            lower_image_position = float(
+                np.mean([pipe.bottom_y for pipe in poles]) / image_height
+            )
+            shape_quality = float(np.mean([pipe.score for pipe in poles]))
+            complete_set_bonus = 1.0 if left is not None and right is not None else 0.0
+
+            spacing_penalty = 0.0
+            if left is not None and right is not None:
+                left_spacing = red_pipe.center_x - left.center_x
+                right_spacing = right.center_x - red_pipe.center_x
+                spacing_penalty = min(
+                    abs(left_spacing - right_spacing) / image_width, 0.25
+                )
+
+            score = (
+                0.50 * apparent_size
+                + 0.20 * lower_image_position
+                + 0.20 * shape_quality
+                + 0.10 * complete_set_bonus
+                - 0.12 * spacing_penalty
+            )
+            if best_gate is None or score > best_gate[0]:
+                best_gate = (score, red_pipe, left, right)
+
+        if best_gate is None:
+            return None, None, None
+        return best_gate[1], best_gate[2], best_gate[3]
 
     def _choose_paired_red_pipe(
         self,
